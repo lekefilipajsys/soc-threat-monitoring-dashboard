@@ -1,0 +1,15 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.env
+.streamlit/secrets.toml
+data/*.db
+data/*.db-shm
+data/*.db-wal
+streamlit.*.log
+*.log
+.DS_Store
+Monitor-situation-dashboard/
