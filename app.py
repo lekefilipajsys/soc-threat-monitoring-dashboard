@@ -8,7 +8,7 @@ import json
 import textwrap
 import ipaddress
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -104,6 +104,47 @@ SEVERITY_SCORE = {
     "Info": 10,
 }
 STATUS_ORDER = ["New", "Investigating", "Resolved", "False Positive"]
+ASSIGNMENT_PRIORITIES = ["P1 Critical", "P2 High", "P3 Medium", "P4 Low"]
+SLA_HOURS = {
+    "P1 Critical": 2,
+    "P2 High": 8,
+    "P3 Medium": 24,
+    "P4 Low": 72,
+}
+SAMPLE_USERS = [
+    {
+        "username": "admin",
+        "display_name": "SOC Analyst",
+        "role": "admin",
+        "shift": "Day",
+        "specialties": "General,Vulnerability,Incident Response",
+        "max_active_alerts": 8,
+    },
+    {
+        "username": "ana.berisha",
+        "display_name": "Ana Berisha",
+        "role": "tier1",
+        "shift": "Day",
+        "specialties": "Phishing,Credential,General",
+        "max_active_alerts": 6,
+    },
+    {
+        "username": "arben.gashi",
+        "display_name": "Arben Gashi",
+        "role": "tier2",
+        "shift": "Swing",
+        "specialties": "Malware,Ransomware,Endpoint",
+        "max_active_alerts": 5,
+    },
+    {
+        "username": "elira.krasniqi",
+        "display_name": "Elira Krasniqi",
+        "role": "tier2",
+        "shift": "Night",
+        "specialties": "Vulnerability,Reconnaissance,Network",
+        "max_active_alerts": 5,
+    },
+]
 SEVERITY_COLORS = {
     "Critical": "#ff4d5e",
     "High": "#ff9f43",
@@ -202,9 +243,23 @@ def init_database() -> None:
                 username TEXT PRIMARY KEY,
                 display_name TEXT NOT NULL,
                 role TEXT NOT NULL,
+                shift TEXT NOT NULL DEFAULT 'Day',
+                specialties TEXT NOT NULL DEFAULT 'General',
+                max_active_alerts INTEGER NOT NULL DEFAULT 6,
+                active INTEGER NOT NULL DEFAULT 1,
                 created_at TEXT NOT NULL
             )
             """
+        )
+        ensure_columns(
+            conn,
+            "users",
+            {
+                "shift": "shift TEXT NOT NULL DEFAULT 'Day'",
+                "specialties": "specialties TEXT NOT NULL DEFAULT 'General'",
+                "max_active_alerts": "max_active_alerts INTEGER NOT NULL DEFAULT 6",
+                "active": "active INTEGER NOT NULL DEFAULT 1",
+            },
         )
         conn.execute(
             """
@@ -300,25 +355,60 @@ def init_database() -> None:
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS alert_assignments (
+                assignment_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                alert_id TEXT NOT NULL,
+                assignee TEXT NOT NULL,
+                priority TEXT NOT NULL,
+                sla_due TEXT NOT NULL,
+                assignment_reason TEXT NOT NULL,
+                assigned_by TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY(alert_id) REFERENCES alerts(alert_id)
+            )
+            """
+        )
         conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_published ON alerts(published)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts(severity)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_status ON alerts(status)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_notes_alert_id ON alert_notes(alert_id)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_investigations_alert_id ON investigations(alert_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_assignments_alert_id ON alert_assignments(alert_id)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_assignments_assignee ON alert_assignments(assignee)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_audit_entity ON audit_logs(entity_type, entity_id)")
         seed_database(conn)
 
 
 def seed_database(conn: sqlite3.Connection) -> None:
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    conn.execute(
-        """
-        INSERT INTO users (username, display_name, role, created_at)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(username) DO NOTHING
-        """,
-        ("admin", "SOC Analyst", "admin", now),
-    )
+    for user in SAMPLE_USERS:
+        conn.execute(
+            """
+            INSERT INTO users (
+                username, display_name, role, shift, specialties,
+                max_active_alerts, active, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+            ON CONFLICT(username) DO UPDATE SET
+                display_name = excluded.display_name,
+                role = excluded.role,
+                shift = excluded.shift,
+                specialties = excluded.specialties,
+                max_active_alerts = excluded.max_active_alerts,
+                active = 1
+            """,
+            (
+                user["username"],
+                user["display_name"],
+                user["role"],
+                user["shift"],
+                user["specialties"],
+                user["max_active_alerts"],
+                now,
+            ),
+        )
 
     for name, url in RSS_FEEDS.items():
         conn.execute(
@@ -327,8 +417,7 @@ def seed_database(conn: sqlite3.Connection) -> None:
             VALUES (?, ?, ?, 1, NULL)
             ON CONFLICT(name) DO UPDATE SET
                 url = excluded.url,
-                source_type = excluded.source_type,
-                enabled = excluded.enabled
+                source_type = excluded.source_type
             """,
             (name, url, "rss"),
         )
@@ -509,15 +598,91 @@ def load_sources() -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def load_enabled_feed_sources() -> dict[str, str]:
+    init_database()
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT name, url
+            FROM sources
+            WHERE source_type = 'rss'
+              AND enabled = 1
+            ORDER BY name
+            """
+        ).fetchall()
+    return {row["name"]: row["url"] for row in rows}
+
+
+def update_source_enabled(source_name: str, enabled: bool, actor: str = "SOC Admin") -> None:
+    init_database()
+    source_name = clean_text(source_name)
+    if not source_name:
+        return
+
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.row_factory = sqlite3.Row
+        current = conn.execute(
+            "SELECT enabled FROM sources WHERE name = ?",
+            (source_name,),
+        ).fetchone()
+        if not current:
+            return
+        old_value = int(current["enabled"])
+        new_value = 1 if enabled else 0
+        conn.execute(
+            "UPDATE sources SET enabled = ? WHERE name = ?",
+            (new_value, source_name),
+        )
+
+    if old_value != new_value:
+        fetch_feed_items.clear()
+        log_audit("source_setting_changed", "source", source_name, "enabled", old_value, new_value, actor)
+
+
+def save_api_key_settings(values: dict[str, str], actor: str = "SOC Admin") -> list[str]:
+    env_path = BASE_DIR / ".env"
+    existing: dict[str, str] = {}
+    if env_path.exists():
+        for line in env_path.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.strip().startswith("#"):
+                key, value = line.split("=", 1)
+                existing[key.strip()] = value.strip()
+
+    updated_keys: list[str] = []
+    for key, value in values.items():
+        cleaned_value = value.strip()
+        if cleaned_value:
+            existing[key] = cleaned_value
+            os.environ[key] = cleaned_value
+            updated_keys.append(key)
+        elif key not in existing:
+            existing[key] = ""
+
+    ordered_keys = ["ABUSEIPDB_API_KEY", "VIRUSTOTAL_API_KEY", "NVD_API_KEY"]
+    lines = [
+        "# Local API keys for Monitor the Situation Dashboard.",
+        "# Do not commit this file. .gitignore excludes it.",
+    ]
+    for key in ordered_keys:
+        lines.append(f"{key}={existing.get(key, '')}")
+    env_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    if updated_keys:
+        log_audit("api_settings_updated", "settings", ".env", "api_keys", "", ",".join(updated_keys), actor)
+    return updated_keys
+
+
 def load_users() -> list[dict]:
     init_database()
     with sqlite3.connect(DB_PATH, timeout=10) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute(
             """
-            SELECT username, display_name, role, created_at
+            SELECT username, display_name, role, shift, specialties,
+                   max_active_alerts, active, created_at
             FROM users
-            ORDER BY created_at
+            ORDER BY active DESC, role, display_name
             """
         ).fetchall()
     return [dict(row) for row in rows]
@@ -667,6 +832,217 @@ def update_investigation(
     if old_owner != cleaned_owner:
         log_audit("owner_changed", "alert", alert_id, "assigned_to", old_owner, cleaned_owner, cleaned_owner)
     log_audit("investigation_update", "alert", alert_id, "action_taken", "", cleaned_action, cleaned_owner)
+
+
+def load_assignment_workload() -> list[dict]:
+    init_database()
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT
+                u.username,
+                u.display_name,
+                u.role,
+                u.shift,
+                u.specialties,
+                u.max_active_alerts,
+                COALESCE(active_counts.active_alerts, 0) AS active_alerts,
+                CASE
+                    WHEN u.max_active_alerts - COALESCE(active_counts.active_alerts, 0) < 0 THEN 0
+                    ELSE u.max_active_alerts - COALESCE(active_counts.active_alerts, 0)
+                END AS capacity_left
+            FROM users u
+            LEFT JOIN (
+                SELECT assigned_to, COUNT(*) AS active_alerts
+                FROM alerts
+                WHERE status IN ('New', 'Investigating')
+                  AND assigned_to <> ''
+                GROUP BY assigned_to
+            ) active_counts ON active_counts.assigned_to = u.display_name
+            WHERE u.active = 1
+            ORDER BY active_alerts ASC, role, display_name
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def assignment_priority_for_alert(alert: dict) -> str:
+    severity = str(alert.get("severity", "Info"))
+    try:
+        risk = int(alert.get("risk") or 0)
+    except (TypeError, ValueError):
+        risk = 0
+
+    if severity == "Critical" or risk >= 85:
+        return "P1 Critical"
+    if severity == "High" or risk >= 70:
+        return "P2 High"
+    if severity == "Medium" or risk >= 45:
+        return "P3 Medium"
+    return "P4 Low"
+
+
+def calculate_sla_due(priority: str) -> str:
+    hours = SLA_HOURS.get(priority, 24)
+    due = datetime.now(timezone.utc) + timedelta(hours=hours)
+    return due.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def recommend_assignee(alert: dict, workload: list[dict]) -> dict:
+    if not workload:
+        return {
+            "display_name": "SOC Analyst",
+            "reason": "Default analyst because no active users are configured.",
+        }
+
+    severity = str(alert.get("severity", "Info"))
+    category = str(alert.get("category", "General")).lower()
+    try:
+        risk = int(alert.get("risk") or 0)
+    except (TypeError, ValueError):
+        risk = 0
+
+    best_user = workload[0]
+    best_score = -999
+    best_reasons: list[str] = []
+
+    for user in workload:
+        role = str(user.get("role", "")).lower()
+        specialties = str(user.get("specialties", "")).lower()
+        active_alerts = int(user.get("active_alerts") or 0)
+        max_active = int(user.get("max_active_alerts") or 1)
+        capacity_left = int(user.get("capacity_left") or 0)
+
+        score = (capacity_left * 10) - (active_alerts * 4)
+        reasons = [f"{active_alerts}/{max_active} active alerts"]
+
+        if category and category in specialties:
+            score += 20
+            reasons.append(f"specialty match: {alert.get('category', 'General')}")
+        if severity in ["Critical", "High"] and role in ["tier2", "admin"]:
+            score += 14
+            reasons.append("senior role for high-severity alert")
+        if severity == "Critical" and role == "tier1":
+            score -= 8
+        if risk >= 85 and "incident response" in specialties:
+            score += 8
+            reasons.append("incident response coverage")
+        if active_alerts >= max_active:
+            score -= 30
+            reasons.append("near capacity")
+
+        if score > best_score:
+            best_score = score
+            best_user = user
+            best_reasons = reasons
+
+    return {
+        "display_name": best_user["display_name"],
+        "reason": "; ".join(best_reasons),
+    }
+
+
+def assign_alert(
+    alert_id: str,
+    assignee: str,
+    priority: str,
+    assignment_reason: str,
+    assigned_by: str,
+) -> dict:
+    init_database()
+    cleaned_assignee = clean_text(assignee) or "SOC Analyst"
+    cleaned_priority = priority if priority in ASSIGNMENT_PRIORITIES else "P3 Medium"
+    cleaned_reason = clean_text(assignment_reason) or "Assigned for SOC triage."
+    cleaned_actor = clean_text(assigned_by) or "SOC Lead"
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    sla_due = calculate_sla_due(cleaned_priority)
+
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.row_factory = sqlite3.Row
+        current = conn.execute(
+            "SELECT status, assigned_to FROM alerts WHERE alert_id = ?",
+            (alert_id,),
+        ).fetchone()
+        if not current:
+            raise ValueError("Alert not found.")
+
+        old_status = current["status"]
+        old_assignee = current["assigned_to"]
+        new_status = "Investigating" if old_status == "New" else old_status
+
+        conn.execute(
+            """
+            UPDATE alerts
+            SET assigned_to = ?, status = ?, status_updated_at = ?
+            WHERE alert_id = ?
+            """,
+            (cleaned_assignee, new_status, now, alert_id),
+        )
+        conn.execute(
+            """
+            INSERT INTO alert_assignments (
+                alert_id, assignee, priority, sla_due,
+                assignment_reason, assigned_by, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                alert_id,
+                cleaned_assignee,
+                cleaned_priority,
+                sla_due,
+                cleaned_reason,
+                cleaned_actor,
+                now,
+            ),
+        )
+
+    if old_assignee != cleaned_assignee:
+        log_audit("alert_assigned", "alert", alert_id, "assigned_to", old_assignee, cleaned_assignee, cleaned_actor)
+    if old_status != new_status:
+        log_audit("status_changed", "alert", alert_id, "status", old_status, new_status, cleaned_actor)
+    log_audit("assignment_priority", "alert", alert_id, "priority", "", cleaned_priority, cleaned_actor)
+    log_audit("assignment_sla", "alert", alert_id, "sla_due", "", sla_due, cleaned_actor)
+
+    return {
+        "assignee": cleaned_assignee,
+        "priority": cleaned_priority,
+        "sla_due": sla_due,
+        "status": new_status,
+    }
+
+
+def load_assignments(limit: int = 200) -> list[dict]:
+    init_database()
+    with sqlite3.connect(DB_PATH, timeout=10) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            """
+            SELECT
+                aa.assignment_id,
+                aa.alert_id,
+                aa.assignee,
+                aa.priority,
+                aa.sla_due,
+                aa.assignment_reason,
+                aa.assigned_by,
+                aa.created_at,
+                a.status,
+                a.severity,
+                a.risk,
+                a.source,
+                a.category,
+                a.title
+            FROM alert_assignments aa
+            JOIN alerts a ON a.alert_id = aa.alert_id
+            ORDER BY aa.created_at DESC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+    return [dict(row) for row in rows]
 
 
 def load_api_lookups() -> list[dict]:
@@ -1158,6 +1534,7 @@ def generate_report_pdf(df: pd.DataFrame) -> bytes:
     resolved = df[df["status"].astype(str) == "Resolved"].copy()
     notes = pd.DataFrame(load_notes())
     investigations = pd.DataFrame(load_investigations())
+    assignments = pd.DataFrame(load_assignments(limit=50))
 
     lines = [
         "Monitor the Situation Dashboard - SOC Report",
@@ -1167,6 +1544,7 @@ def generate_report_pdf(df: pd.DataFrame) -> bytes:
         f"Critical alerts: {len(critical)}",
         f"Active investigations: {len(active)}",
         f"Resolved alerts: {len(resolved)}",
+        f"Assignments: {len(assignments)}",
         f"Notes: {len(notes)}",
         "",
         "Critical Alerts",
@@ -1193,6 +1571,16 @@ def generate_report_pdf(df: pd.DataFrame) -> bytes:
                 f"({row['disposition']}): {row['action_taken']}"
             )
 
+    lines.extend(["", "Recent Assignments"])
+    if assignments.empty:
+        lines.append("- No assignments recorded.")
+    else:
+        for _, row in assignments.head(12).iterrows():
+            lines.append(
+                f"- {row['created_at']} assigned to {row['assignee']} "
+                f"priority={row['priority']} due={row['sla_due']}: {row['title']}"
+            )
+
     lines.extend(["", "Recent Notes"])
     if notes.empty:
         lines.append("- No notes recorded.")
@@ -1201,6 +1589,123 @@ def generate_report_pdf(df: pd.DataFrame) -> bytes:
             lines.append(f"- {row['created_at']} [{row['severity']}] {row['title']}: {row['note']}")
 
     return build_simple_pdf(lines)
+
+
+def build_report_payload(df: pd.DataFrame) -> dict:
+    generated_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    critical = df[df["severity"].astype(str) == "Critical"].copy()
+    active = df[df["status"].astype(str).isin(["New", "Investigating"])].copy()
+    resolved = df[df["status"].astype(str) == "Resolved"].copy()
+    assignments = pd.DataFrame(load_assignments(limit=100))
+    investigations = pd.DataFrame(load_investigations())
+    notes = pd.DataFrame(load_notes())
+    lookups = pd.DataFrame(load_api_lookups())
+
+    alert_columns = [
+        "published",
+        "status",
+        "assigned_to",
+        "severity",
+        "risk",
+        "source",
+        "category",
+        "title",
+        "summary",
+        "link",
+    ]
+    return {
+        "metadata": {
+            "report_name": "Monitor the Situation SOC Report",
+            "generated_utc": generated_utc,
+            "database": str(DB_PATH.name),
+        },
+        "summary": {
+            "total_alerts": int(len(df)),
+            "critical_alerts": int(len(critical)),
+            "active_cases": int(len(active)),
+            "resolved_alerts": int(len(resolved)),
+            "assignments": int(len(assignments)),
+            "notes": int(len(notes)),
+            "api_lookups": int(len(lookups)),
+            "average_risk": round(float(df["risk"].mean()), 1) if not df.empty else 0,
+        },
+        "critical_alerts": dataframe_records(critical, alert_columns, limit=25),
+        "active_cases": dataframe_records(active, alert_columns, limit=50),
+        "resolved_alerts": dataframe_records(resolved, alert_columns, limit=25),
+        "recent_assignments": dataframe_records(assignments, limit=50),
+        "recent_investigations": dataframe_records(investigations, limit=50),
+        "recent_notes": dataframe_records(notes, limit=50),
+        "recent_api_lookups": dataframe_records(lookups, limit=50),
+    }
+
+
+def generate_report_markdown(df: pd.DataFrame) -> str:
+    payload = build_report_payload(df)
+    summary = payload["summary"]
+    lines = [
+        "# Monitor the Situation SOC Report",
+        "",
+        f"Generated: {payload['metadata']['generated_utc']}",
+        "",
+        "## Executive Summary",
+        "",
+        f"- Total alerts: {summary['total_alerts']}",
+        f"- Critical alerts: {summary['critical_alerts']}",
+        f"- Active cases: {summary['active_cases']}",
+        f"- Resolved alerts: {summary['resolved_alerts']}",
+        f"- Assignments: {summary['assignments']}",
+        f"- Notes: {summary['notes']}",
+        f"- API lookups: {summary['api_lookups']}",
+        f"- Average risk: {summary['average_risk']}",
+        "",
+        "## Critical Alerts",
+    ]
+
+    critical_alerts = payload["critical_alerts"]
+    if not critical_alerts:
+        lines.append("- No critical alerts in the current dataset.")
+    else:
+        for row in critical_alerts[:15]:
+            lines.append(
+                f"- [{row['severity']}] risk={row['risk']} status={row['status']} "
+                f"source={row['source']} title={row['title']}"
+            )
+
+    lines.extend(["", "## Active Cases"])
+    active_cases = payload["active_cases"]
+    if not active_cases:
+        lines.append("- No active cases.")
+    else:
+        for row in active_cases[:15]:
+            owner = row.get("assigned_to") or "Unassigned"
+            lines.append(f"- owner={owner} risk={row['risk']} title={row['title']}")
+
+    lines.extend(["", "## Recent Assignments"])
+    assignments = payload["recent_assignments"]
+    if not assignments:
+        lines.append("- No assignments recorded.")
+    else:
+        for row in assignments[:15]:
+            lines.append(
+                f"- {row['created_at']} {row['assignee']} {row['priority']} "
+                f"due={row['sla_due']} title={row['title']}"
+            )
+
+    lines.extend(["", "## Recent Notes"])
+    notes = payload["recent_notes"]
+    if not notes:
+        lines.append("- No notes recorded.")
+    else:
+        for row in notes[:15]:
+            lines.append(f"- {row['created_at']} {row['title']}: {row['note']}")
+
+    return "\n".join(lines) + "\n"
+
+
+def build_executive_summary_csv(df: pd.DataFrame) -> bytes:
+    payload = build_report_payload(df)
+    row = {**payload["metadata"], **payload["summary"]}
+    return pd.DataFrame([row]).to_csv(index=False).encode("utf-8")
 
 
 def load_table_counts() -> dict[str, int]:
@@ -1212,6 +1717,7 @@ def load_table_counts() -> dict[str, int]:
         "alert_notes",
         "api_lookups",
         "investigations",
+        "alert_assignments",
         "nvd_cves",
         "audit_logs",
     ]
@@ -1264,7 +1770,7 @@ def fetch_feed_items(limit_per_feed: int = 8) -> list[dict]:
     items: list[dict] = []
     headers = {"User-Agent": "monitor-situation-dashboard/1.0"}
 
-    for source, url in RSS_FEEDS.items():
+    for source, url in load_enabled_feed_sources().items():
         try:
             response = requests.get(url, headers=headers, timeout=8)
             response.raise_for_status()
@@ -1314,6 +1820,63 @@ def build_dataframe(items: Iterable[dict]) -> pd.DataFrame:
     df["severity"] = pd.Categorical(df["severity"], categories=SEVERITY_ORDER, ordered=True)
     df["status"] = pd.Categorical(df["status"].fillna("New"), categories=STATUS_ORDER, ordered=True)
     return df.sort_values(["severity", "published_dt"], ascending=[True, False])
+
+
+def dataframe_records(df: pd.DataFrame, columns: list[str] | None = None, limit: int | None = None) -> list[dict]:
+    if df.empty:
+        return []
+    visible = df[columns].copy() if columns else df.copy()
+    if limit is not None:
+        visible = visible.head(limit)
+    for column in visible.columns:
+        visible[column] = visible[column].map(lambda value: "" if pd.isna(value) else str(value))
+    return visible.to_dict(orient="records")
+
+
+def render_paginated_dataframe(
+    df: pd.DataFrame,
+    key: str,
+    columns: list[str] | None = None,
+    column_config: dict | None = None,
+    page_size_options: tuple[int, ...] = (10, 25, 50, 100),
+) -> None:
+    if df.empty:
+        st.info("No rows to display.")
+        return
+
+    visible = df[columns].copy() if columns else df.copy()
+    total_rows = len(visible)
+    controls = st.columns([1.2, 1, 1])
+    page_size = int(
+        controls[0].selectbox(
+            "Rows per page",
+            page_size_options,
+            index=1 if 25 in page_size_options else 0,
+            key=f"{key}_page_size",
+        )
+    )
+    total_pages = max(1, (total_rows + page_size - 1) // page_size)
+    current_value = min(int(st.session_state.get(f"{key}_page", 1)), total_pages)
+    page = int(
+        controls[1].number_input(
+            "Page",
+            min_value=1,
+            max_value=total_pages,
+            value=current_value,
+            step=1,
+            key=f"{key}_page",
+        )
+    )
+    start = (page - 1) * page_size
+    end = min(start + page_size, total_rows)
+    controls[2].metric("Showing", f"{start + 1}-{end} / {total_rows}")
+
+    st.dataframe(
+        visible.iloc[start:end],
+        use_container_width=True,
+        hide_index=True,
+        column_config=column_config,
+    )
 
 
 def metric_card(label: str, value: object, help_text: str | None = None) -> None:
@@ -1724,10 +2287,9 @@ def render_alert_table(df: pd.DataFrame) -> None:
             "link",
         ]
     ].copy()
-    st.dataframe(
+    render_paginated_dataframe(
         visible,
-        use_container_width=True,
-        hide_index=True,
+        key="live_alert_queue",
         column_config={
             "link": st.column_config.LinkColumn("link"),
             "summary": st.column_config.TextColumn("summary", width="large"),
@@ -1791,22 +2353,20 @@ def render_investigation_panel(df: pd.DataFrame) -> None:
     if active.empty:
         st.info("No active investigations.")
     else:
-        st.dataframe(
-            active[
-                [
-                    "status",
-                    "assigned_to",
-                    "severity",
-                    "risk",
-                    "source",
-                    "category",
-                    "published",
-                    "title",
-                    "summary",
-                ]
+        render_paginated_dataframe(
+            active,
+            key="active_investigation_queue",
+            columns=[
+                "status",
+                "assigned_to",
+                "severity",
+                "risk",
+                "source",
+                "category",
+                "published",
+                "title",
+                "summary",
             ],
-            use_container_width=True,
-            hide_index=True,
             column_config={
                 "title": st.column_config.TextColumn("title", width="large"),
                 "summary": st.column_config.TextColumn("summary", width="large"),
@@ -1818,21 +2378,19 @@ def render_investigation_panel(df: pd.DataFrame) -> None:
     if investigations.empty:
         st.info("No investigation updates saved yet.")
     else:
-        st.dataframe(
-            investigations[
-                [
-                    "created_at",
-                    "status",
-                    "owner",
-                    "disposition",
-                    "severity",
-                    "source",
-                    "title",
-                    "action_taken",
-                ]
+        render_paginated_dataframe(
+            investigations,
+            key="investigation_history",
+            columns=[
+                "created_at",
+                "status",
+                "owner",
+                "disposition",
+                "severity",
+                "source",
+                "title",
+                "action_taken",
             ],
-            use_container_width=True,
-            hide_index=True,
             column_config={
                 "title": st.column_config.TextColumn("title", width="large"),
                 "action_taken": st.column_config.TextColumn("action_taken", width="large"),
@@ -1840,17 +2398,135 @@ def render_investigation_panel(df: pd.DataFrame) -> None:
         )
 
 
+def render_assignment_panel(df: pd.DataFrame) -> None:
+    st.subheader("Alert Assignment Center")
+
+    if "alert_id" not in df.columns or df.empty:
+        st.info("No saved alerts are available for assignment yet.")
+        return
+
+    active = df[df["status"].astype(str).isin(["New", "Investigating"])].copy()
+    unassigned_count = int((active["assigned_to"].fillna("").astype(str).str.strip() == "").sum())
+    assigned_count = int((active["assigned_to"].fillna("").astype(str).str.strip() != "").sum())
+    critical_unassigned = int(
+        (
+            (active["assigned_to"].fillna("").astype(str).str.strip() == "")
+            & (active["severity"].astype(str) == "Critical")
+        ).sum()
+    )
+
+    metric_cols = st.columns(3)
+    metric_cols[0].metric("Unassigned Active", unassigned_count)
+    metric_cols[1].metric("Assigned Active", assigned_count)
+    metric_cols[2].metric("Critical Unassigned", critical_unassigned)
+
+    workload = load_assignment_workload()
+    workload_df = pd.DataFrame(workload)
+    st.markdown("#### Analyst Workload")
+    if workload_df.empty:
+        st.info("No active analysts are configured.")
+    else:
+        st.dataframe(
+            workload_df[
+                [
+                    "display_name",
+                    "role",
+                    "shift",
+                    "specialties",
+                    "active_alerts",
+                    "max_active_alerts",
+                    "capacity_left",
+                ]
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    st.markdown("#### Assign / Reassign Alert")
+    if active.empty:
+        st.info("No active alerts to assign.")
+    else:
+        active = active.sort_values(["severity", "risk", "published_dt"], ascending=[True, False, False])
+        options = {
+            f"{row['severity']} | risk {row['risk']} | {row['source']} | {row['title'][:90]}": row["alert_id"]
+            for _, row in active.head(300).iterrows()
+        }
+        selected_label = st.selectbox("Alert", list(options.keys()), key="assignment_alert")
+        selected_alert = active[active["alert_id"] == options[selected_label]].iloc[0].to_dict()
+        recommendation = recommend_assignee(selected_alert, workload)
+        default_priority = assignment_priority_for_alert(selected_alert)
+        assignees = [user["display_name"] for user in workload] or ["SOC Analyst"]
+        default_assignee_index = assignees.index(recommendation["display_name"]) if recommendation["display_name"] in assignees else 0
+        default_priority_index = ASSIGNMENT_PRIORITIES.index(default_priority)
+        st.caption(
+            f"Suggested analyst: {recommendation['display_name']} | "
+            f"Reason: {recommendation['reason']} | "
+            f"SLA target: {SLA_HOURS[default_priority]}h for {default_priority}"
+        )
+
+        with st.form("assignment_form"):
+            assignee = st.selectbox("Assignee", assignees, index=default_assignee_index)
+            priority = st.selectbox("Priority / SLA", ASSIGNMENT_PRIORITIES, index=default_priority_index)
+            assigned_by = st.text_input("Assigned By", value="SOC Lead")
+            assignment_reason = st.text_area(
+                "Assignment Reason",
+                placeholder="Example: Critical VPN exposure needs senior vulnerability analyst follow-up.",
+            )
+            submitted = st.form_submit_button("Assign alert", use_container_width=True)
+
+        if submitted:
+            result = assign_alert(
+                options[selected_label],
+                assignee,
+                priority,
+                assignment_reason,
+                assigned_by,
+            )
+            st.success(
+                f"Assigned to {result['assignee']} as {result['priority']}. "
+                f"SLA due: {result['sla_due']}."
+            )
+
+    st.markdown("#### Assignment History")
+    assignments = pd.DataFrame(load_assignments())
+    if assignments.empty:
+        st.info("No assignments saved yet.")
+    else:
+        render_paginated_dataframe(
+            assignments,
+            key="assignment_history",
+            columns=[
+                "created_at",
+                "assignee",
+                "priority",
+                "sla_due",
+                "assigned_by",
+                "status",
+                "severity",
+                "risk",
+                "source",
+                "title",
+                "assignment_reason",
+            ],
+            column_config={
+                "title": st.column_config.TextColumn("title", width="large"),
+                "assignment_reason": st.column_config.TextColumn("assignment_reason", width="large"),
+            },
+        )
+
+
 def render_database_history(df: pd.DataFrame) -> None:
     st.subheader("Database History")
     counts = load_table_counts()
-    col1, col2, col3, col4, col5, col6, col7 = st.columns(7)
+    col1, col2, col3, col4, col5, col6, col7, col8 = st.columns(8)
     col1.metric("Alerts", counts["alerts"])
     col2.metric("Sources", counts["sources"])
     col3.metric("Notes", counts["alert_notes"])
     col4.metric("Investigations", counts["investigations"])
-    col5.metric("API Lookups", counts["api_lookups"])
-    col6.metric("NVD CVEs", counts["nvd_cves"])
-    col7.metric("Audit Logs", counts["audit_logs"])
+    col5.metric("Assignments", counts["alert_assignments"])
+    col6.metric("API Lookups", counts["api_lookups"])
+    col7.metric("NVD CVEs", counts["nvd_cves"])
+    col8.metric("Audit Logs", counts["audit_logs"])
 
     history_columns = [
         "published",
@@ -1882,10 +2558,9 @@ def render_database_history(df: pd.DataFrame) -> None:
         mime="text/csv",
         use_container_width=True,
     )
-    st.dataframe(
+    render_paginated_dataframe(
         history,
-        use_container_width=True,
-        hide_index=True,
+        key="database_history",
         column_config={
             "link": st.column_config.LinkColumn("link"),
             "summary": st.column_config.TextColumn("summary", width="large"),
@@ -1921,10 +2596,10 @@ def render_notes_panel(df: pd.DataFrame) -> None:
         st.info("No notes saved yet.")
         return
 
-    st.dataframe(
-        notes[["created_at", "severity", "source", "title", "note"]],
-        use_container_width=True,
-        hide_index=True,
+    render_paginated_dataframe(
+        notes,
+        key="notes_history",
+        columns=["created_at", "severity", "source", "title", "note"],
         column_config={
             "title": st.column_config.TextColumn("title", width="large"),
             "note": st.column_config.TextColumn("note", width="large"),
@@ -1972,17 +2647,16 @@ def render_threat_lookup_panel(df: pd.DataFrame) -> None:
     if lookups.empty:
         st.info("No lookups recorded yet.")
     else:
-        st.dataframe(lookups, use_container_width=True, hide_index=True)
+        render_paginated_dataframe(lookups, key="lookup_history")
 
     nvd_cves = pd.DataFrame(load_nvd_cves())
     st.markdown("#### NVD CVE Cache")
     if nvd_cves.empty:
         st.info("No NVD CVEs cached yet.")
     else:
-        st.dataframe(
+        render_paginated_dataframe(
             nvd_cves,
-            use_container_width=True,
-            hide_index=True,
+            key="nvd_cve_cache",
             column_config={
                 "description": st.column_config.TextColumn("description", width="large"),
                 "affected_products": st.column_config.TextColumn("affected_products", width="large"),
@@ -1991,21 +2665,78 @@ def render_threat_lookup_panel(df: pd.DataFrame) -> None:
 
 
 def render_reports_panel(df: pd.DataFrame) -> None:
-    st.subheader("PDF Reports")
-    st.write("Generate a SOC report with critical alerts, active investigations, resolved alerts, notes, and timestamp.")
+    st.subheader("Professional Reports & Exports")
+    st.write("Generate executive, analyst, and machine-readable exports for alerts, assignments, investigations, and notes.")
 
-    preview = {
-        "critical_alerts": int((df["severity"].astype(str) == "Critical").sum()),
-        "active_investigations": int(df["status"].astype(str).isin(["New", "Investigating"]).sum()),
-        "resolved_alerts": int((df["status"].astype(str) == "Resolved").sum()),
-        "notes": len(load_notes()),
-        "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+    payload = build_report_payload(df)
+    summary = payload["summary"]
+    generated_stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    metric_cols = st.columns(5)
+    metric_cols[0].metric("Total Alerts", summary["total_alerts"])
+    metric_cols[1].metric("Critical", summary["critical_alerts"])
+    metric_cols[2].metric("Active Cases", summary["active_cases"])
+    metric_cols[3].metric("Assignments", summary["assignments"])
+    metric_cols[4].metric("Average Risk", summary["average_risk"])
+
+    export_alert_columns = [
+        "published",
+        "status",
+        "assigned_to",
+        "severity",
+        "risk",
+        "cvss_score",
+        "api_risk_delta",
+        "source",
+        "category",
+        "title",
+        "summary",
+        "link",
+    ]
+    export_alert_columns = [column for column in export_alert_columns if column in df.columns]
+    exports = {
+        "executive_summary": build_executive_summary_csv(df),
+        "alerts_csv": df[export_alert_columns].to_csv(index=False).encode("utf-8"),
+        "incident_package_json": json.dumps(payload, indent=2, sort_keys=True).encode("utf-8"),
+        "markdown_report": generate_report_markdown(df).encode("utf-8"),
     }
-    st.json(preview)
 
+    st.markdown("#### Export Package")
+    left, right = st.columns(2)
+    with left:
+        st.download_button(
+            "Download executive summary CSV",
+            data=exports["executive_summary"],
+            file_name=f"soc_executive_summary_{generated_stamp}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+        st.download_button(
+            "Download full alerts CSV",
+            data=exports["alerts_csv"],
+            file_name=f"soc_alerts_export_{generated_stamp}.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+    with right:
+        st.download_button(
+            "Download incident package JSON",
+            data=exports["incident_package_json"],
+            file_name=f"soc_incident_package_{generated_stamp}.json",
+            mime="application/json",
+            use_container_width=True,
+        )
+        st.download_button(
+            "Download Markdown report",
+            data=exports["markdown_report"],
+            file_name=f"soc_report_{generated_stamp}.md",
+            mime="text/markdown",
+            use_container_width=True,
+        )
+
+    st.markdown("#### PDF Report")
     if st.button("Generate PDF report", use_container_width=True):
         st.session_state["soc_report_pdf"] = generate_report_pdf(df)
-        st.session_state["soc_report_name"] = f"soc_report_{datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%S')}.pdf"
+        st.session_state["soc_report_name"] = f"soc_report_{generated_stamp}.pdf"
         log_audit("report_generated", "report", "soc_pdf", "format", "", "pdf")
 
     if "soc_report_pdf" in st.session_state:
@@ -2016,6 +2747,9 @@ def render_reports_panel(df: pd.DataFrame) -> None:
             mime="application/pdf",
             use_container_width=True,
         )
+
+    st.markdown("#### Report Preview")
+    st.json(payload["summary"])
 
 
 def render_admin_panel() -> None:
@@ -2037,7 +2771,103 @@ def render_admin_panel() -> None:
     if audit_logs.empty:
         st.info("No audit logs recorded yet.")
     else:
-        st.dataframe(audit_logs, use_container_width=True, hide_index=True)
+        render_paginated_dataframe(audit_logs, key="admin_audit_logs")
+
+
+def render_settings_panel() -> None:
+    st.subheader("Settings")
+
+    st.markdown("#### API Keys")
+    api_rows = pd.DataFrame(
+        [
+            {
+                "provider": "VirusTotal",
+                "env_var": "VIRUSTOTAL_API_KEY",
+                "status": "loaded" if os.getenv("VIRUSTOTAL_API_KEY") else "local mode",
+                "required_for": "IP, domain, URL, and hash reputation",
+            },
+            {
+                "provider": "AbuseIPDB",
+                "env_var": "ABUSEIPDB_API_KEY",
+                "status": "loaded" if os.getenv("ABUSEIPDB_API_KEY") else "local mode",
+                "required_for": "IP abuse confidence and reporting history",
+            },
+            {
+                "provider": "NVD",
+                "env_var": "NVD_API_KEY",
+                "status": "loaded" if os.getenv("NVD_API_KEY") else "public API",
+                "required_for": "Optional CVE lookup rate-limit support",
+            },
+        ]
+    )
+    st.dataframe(api_rows, use_container_width=True, hide_index=True)
+    st.caption("API key values are never displayed. Blank fields keep the current local value.")
+
+    with st.form("api_key_settings_form"):
+        vt_key = st.text_input("VirusTotal API key", type="password", placeholder="Leave blank to keep current value")
+        abuse_key = st.text_input("AbuseIPDB API key", type="password", placeholder="Leave blank to keep current value")
+        nvd_key = st.text_input("NVD API key", type="password", placeholder="Optional; leave blank to keep current value")
+        actor = st.text_input("Changed By", value="SOC Admin")
+        submitted = st.form_submit_button("Save local API key settings", use_container_width=True)
+
+    if submitted:
+        updated = save_api_key_settings(
+            {
+                "VIRUSTOTAL_API_KEY": vt_key,
+                "ABUSEIPDB_API_KEY": abuse_key,
+                "NVD_API_KEY": nvd_key,
+            },
+            actor,
+        )
+        if updated:
+            st.success(f"Saved local settings for: {', '.join(updated)}")
+        else:
+            st.info("No new API key values were entered. Existing local settings were kept.")
+
+    env_template = "\n".join(
+        [
+            "# Local API keys. Do not commit this file.",
+            "ABUSEIPDB_API_KEY=",
+            "VIRUSTOTAL_API_KEY=",
+            "NVD_API_KEY=",
+            "",
+        ]
+    )
+    st.download_button(
+        "Download .env template",
+        data=env_template.encode("utf-8"),
+        file_name=".env.example",
+        mime="text/plain",
+        use_container_width=True,
+    )
+
+    st.markdown("#### Threat Feed Sources")
+    sources = pd.DataFrame(load_sources())
+    if sources.empty:
+        st.info("No sources configured yet.")
+    else:
+        render_paginated_dataframe(sources, key="settings_sources", page_size_options=(5, 10, 25))
+        source_names = sources["name"].astype(str).tolist()
+        selected_source = st.selectbox("Source", source_names)
+        source_row = sources[sources["name"].astype(str) == selected_source].iloc[0]
+        enabled = st.checkbox(
+            "Enabled for refresh",
+            value=bool(int(source_row["enabled"])),
+            key=f"source_enabled_{selected_source}",
+        )
+        changed_by = st.text_input("Source Setting Changed By", value="SOC Admin")
+        if st.button("Save source setting", use_container_width=True):
+            update_source_enabled(selected_source, enabled, changed_by)
+            st.success(f"{selected_source} is now {'enabled' if enabled else 'disabled'} for feed refresh.")
+            st.rerun()
+
+    st.markdown("#### Runtime")
+    counts = load_table_counts()
+    runtime_cols = st.columns(4)
+    runtime_cols[0].metric("Database", DB_PATH.name)
+    runtime_cols[1].metric("Saved Alerts", counts["alerts"])
+    runtime_cols[2].metric("Sources", counts["sources"])
+    runtime_cols[3].metric("Auto Refresh", "15 min")
 
 
 def render_api_status(checked_count: int, total_alerts: int) -> None:
@@ -2094,8 +2924,8 @@ def main() -> None:
     filtered = filter_dataframe(df)
     render_api_status(checked_count, len(df))
 
-    board_tab, investigations_tab, lookup_tab, reports_tab, history_tab, notes_tab, admin_tab = st.tabs(
-        ["Situation Board", "Investigations", "Threat Lookup", "Reports", "Database History", "Notes", "Admin"]
+    board_tab, assignments_tab, investigations_tab, lookup_tab, reports_tab, history_tab, notes_tab, settings_tab, admin_tab = st.tabs(
+        ["Situation Board", "Assignments", "Investigations", "Threat Lookup", "Reports", "Database History", "Notes", "Settings", "Admin"]
     )
 
     with board_tab:
@@ -2106,6 +2936,9 @@ def main() -> None:
             render_charts(filtered)
             render_map(filtered)
             render_alert_table(filtered)
+
+    with assignments_tab:
+        render_assignment_panel(df)
 
     with investigations_tab:
         render_investigation_panel(df)
@@ -2121,6 +2954,9 @@ def main() -> None:
 
     with notes_tab:
         render_notes_panel(df)
+
+    with settings_tab:
+        render_settings_panel()
 
     with admin_tab:
         render_admin_panel()

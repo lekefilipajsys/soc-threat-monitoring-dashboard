@@ -28,12 +28,14 @@ Professional SOC-style cybersecurity dashboard built with Python, Streamlit, SQL
 - Alert severity classification and smarter risk scoring
 - SQLite persistence in `data/alerts.db`
 - Alert workflow: `New`, `Investigating`, `Resolved`, `False Positive`
+- Advanced alert assignment center with analyst workload, priority, SLA due time, recommendations, and history
 - Investigation owner, disposition, action taken, and history
 - Real threat lookup tab for VirusTotal, AbuseIPDB, and NVD
 - NVD CVE enrichment with CVSS score, official severity, description, and affected products
+- Pagination controls for large alert, lookup, audit, and history tables
+- Settings page for threat feed sources and local API key configuration
 - Audit logs for status changes, notes, lookups, risk updates, and report generation
-- PDF SOC report generator
-- CSV export for alert history
+- Professional exports: PDF, executive summary CSV, full alerts CSV, incident package JSON, and Markdown report
 - GitHub-safe `.env.example`, `.gitignore`, theme config, license, and security policy
 
 ## Install
